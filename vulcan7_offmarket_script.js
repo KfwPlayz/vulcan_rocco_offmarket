@@ -487,11 +487,33 @@ const selectFolderInPage = (targetFolderName) => {
         const fullName = nameEl?.innerText?.trim();
         if (!fullName) continue;
 
+        const rowText = row.innerText || "";
+        // "Hollywood, FL · Local time 8:05 AM" is shown under each lead: a backup source for city and state
+        let listLocation = "";
+        for (const ln of rowText.split(/\n+/)) {
+          if (/local time/i.test(ln)) { listLocation = ln.split("·")[0].replace(/\s+/g, " ").trim(); break; }
+        }
+
         const phoneDiv = document.querySelector(`div[id='cell-example-${id}-${phoneCell}']`);
-        const phone = phoneDiv?.innerText?.trim() || "";
+        let phone = phoneDiv?.innerText?.trim() || "";
+        if (!phone) {
+          // The column layout changed or the cell id is different: use the first phone shown in the row
+          const tel = row.querySelector("a[href^='tel:']");
+          let cellPhone = "";
+          for (const sp of row.querySelectorAll('[class*="cell_"] span')) {
+            const t = (sp.textContent || "").trim();
+            if (/^\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}$/.test(t)) { cellPhone = t; break; }
+          }
+          phone = cellPhone || (tel?.textContent || "").trim() || (rowText.match(/\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/) || [""])[0];
+        }
 
         const emailEl = document.querySelector(`div[id='cell-example-${id}-${emailCell}'] a[href^='mailto:']`);
-        const email = emailEl?.getAttribute("href")?.replace("mailto:", "").trim() || "";
+        let email = emailEl?.getAttribute("href")?.replace("mailto:", "").trim() || "";
+        if (!email) {
+          const mail = row.querySelector("a[href^='mailto:']");
+          email = mail?.getAttribute("href")?.replace("mailto:", "").trim() ||
+            (rowText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i) || [""])[0];
+        }
 
         const nameParts = fullName.split(" ");
         out.push({
@@ -500,7 +522,8 @@ const selectFolderInPage = (targetFolderName) => {
           last_name: nameParts.slice(1).join(" "),
           phone,
           email,
-          contact_id: id
+          contact_id: id,
+          list_location: listLocation
         });
       }
 
@@ -508,6 +531,7 @@ const selectFolderInPage = (targetFolderName) => {
     }, { phoneCell: PHONE_CELL_ID, emailCell: EMAIL_CELL_ID });
 
     console.log(`✅ Found ${leads.length} raw leads in "${LIST_LABEL}"`);
+    console.log(`ℹ️ List rows show a phone for ${leads.filter((l) => l.phone).length} and an email for ${leads.filter((l) => l.email).length} of ${leads.length} leads.`);
 
     // ---------- De-duplicate ----------
     const seen = new Set();
@@ -523,6 +547,7 @@ const selectFolderInPage = (targetFolderName) => {
 
     // ---------- Pull details for each lead ----------
     let debugPrinted = false;
+    let addrDumped = false, phoneDumped = false; // markup dumps, once each per run
 
     for (const lead of unsentLeads) {
       Object.assign(lead, DEFAULT_DETAIL);
@@ -545,6 +570,11 @@ const selectFolderInPage = (targetFolderName) => {
             { timeout: 10000 }
           );
         }
+
+        // The phone and address blocks can render a moment after the MLS table, so give them time
+        // before reading (not fatal if a lead really has none).
+        await detailPage.waitForSelector('tbody[data-section="phones"] tr, tbody[data-section="phones"] a[data-type="phone"], a[data-type="phone"], a[href^="tel:"]', { timeout: 6000 }).catch(() => {});
+        await detailPage.waitForSelector('a[data-type="address"], [data-type="address"], [class~="tw:whitespace-pre-line"]', { timeout: 5000 }).catch(() => {});
 
         // Optional: dump labels + phone markup once so selectors can be confirmed
         if (DEBUG_FIELDS && !debugPrinted) {
@@ -582,6 +612,26 @@ const selectFolderInPage = (targetFolderName) => {
 
           // Owner 2 = the second name listed under "Name" (the one that is not #primary_name)
           const getOwner2 = () => {
+            const old = getOwner2Old();
+            if (old.first || old.last) return old;
+            // New contact page: the second row of the names section is the second owner
+            const rows = Array.from(document.querySelectorAll('tbody[data-section="names"] tr'));
+            if (rows.length > 1) {
+              const td = rows[1].querySelector("td");
+              if (td) {
+                const c = td.cloneNode(true);
+                c.querySelectorAll('[data-test="row-controls"]').forEach((e) => e.remove());
+                const t = clean(c.textContent);
+                if (t && !/^[+-]$/.test(t)) {
+                  const parts = t.split(" ");
+                  return { first: parts[0] || "", last: parts.slice(1).join(" ") };
+                }
+              }
+            }
+            return { first: "", last: "" };
+          };
+
+          const getOwner2Old = () => {
             const el = document.querySelector(
               'tbody[data-section="names"] a[data-type="fullname"]:not(#primary_name)'
             );
@@ -621,10 +671,52 @@ const selectFolderInPage = (targetFolderName) => {
             return "";
           };
 
+          // New contact page: one <tr> per number in tbody[data-section="phones"], the number is
+          // plain text inside a button, and a "DNC" badge sits next to flagged numbers.
+          const getPhonesNew = () => {
+            const phones = [];
+            const dnc = [];
+            const section = document.querySelector('tbody[data-section="phones"]');
+            const re = /\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/;
+            if (section) {
+              for (const tr of Array.from(section.querySelectorAll("tr"))) {
+                const td = tr.querySelector("td");
+                if (!td) continue;
+                const c = td.cloneNode(true);
+                c.querySelectorAll('[data-test="row-controls"]').forEach((e) => e.remove());
+                const txt = clean(c.textContent);
+                const m = txt.match(re);
+                if (!m) continue;
+                phones.push(m[0]);
+                dnc.push(/\bDNC\b/.test(txt) ? "DNC" : "");
+                if (phones.length === 5) break;
+              }
+            }
+            while (phones.length < 5) { phones.push(""); dnc.push(""); }
+            return { phones, dnc };
+          };
+
           const getPhones = () => {
-            const phoneLinks = Array.from(
+            const old = getPhonesOld();
+            return old.phones.some(Boolean) ? old : getPhonesNew();
+          };
+
+          const getPhonesOld = () => {
+            let phoneLinks = Array.from(
               document.querySelectorAll('tbody[data-section="phones"] a[data-type="phone"]')
-            ).slice(0, 5);
+            );
+            // Fallbacks if the phones section markup changes
+            if (!phoneLinks.length) phoneLinks = Array.from(document.querySelectorAll('a[data-type="phone"]'));
+            if (!phoneLinks.length) {
+              const seenDigits = new Set();
+              phoneLinks = Array.from(document.querySelectorAll('a[href^="tel:"]')).filter((a) => {
+                const d = (a.getAttribute("href") || "").replace(/\D/g, "").slice(-10);
+                if (!d || seenDigits.has(d)) return false;
+                seenDigits.add(d);
+                return true;
+              });
+            }
+            phoneLinks = phoneLinks.slice(0, 5);
 
             const phones = [];
             const dnc = [];
@@ -656,19 +748,78 @@ const selectFolderInPage = (targetFolderName) => {
           };
 
           // Address object
+          // Walk every address element on the page and take the first one that has a street.
+          // City, state and zip come from the JSON in data-value first, then from the visible
+          // text ("Symmes Twp, Ohio 45140"), so a blank field in the JSON does not lose them.
+          const STATE_ABBR = {"alabama":"AL","alaska":"AK","arizona":"AZ","arkansas":"AR","california":"CA","colorado":"CO","connecticut":"CT","delaware":"DE","district of columbia":"DC","florida":"FL","georgia":"GA","hawaii":"HI","idaho":"ID","illinois":"IL","indiana":"IN","iowa":"IA","kansas":"KS","kentucky":"KY","louisiana":"LA","maine":"ME","maryland":"MD","massachusetts":"MA","michigan":"MI","minnesota":"MN","mississippi":"MS","missouri":"MO","montana":"MT","nebraska":"NE","nevada":"NV","new hampshire":"NH","new jersey":"NJ","new mexico":"NM","new york":"NY","north carolina":"NC","north dakota":"ND","ohio":"OH","oklahoma":"OK","oregon":"OR","pennsylvania":"PA","rhode island":"RI","south carolina":"SC","south dakota":"SD","tennessee":"TN","texas":"TX","utah":"UT","vermont":"VT","virginia":"VA","washington":"WA","west virginia":"WV","wisconsin":"WI","wyoming":"WY"};
+          const stateAbbr = (s) => {
+            const t = clean(s).replace(/\.$/, "");
+            if (!t) return "";
+            if (/^[A-Za-z]{2}$/.test(t)) return t.toUpperCase();
+            return STATE_ABBR[t.toLowerCase()] || t;
+          };
+          const parseCsz = (text) => {
+            const lines = String(text || "").split(/\n+/).map(clean).filter(Boolean);
+            const last = lines[lines.length - 1] || "";
+            const m = last.match(/^(?:.*,\s*)?([^,]+),\s*([A-Za-z][A-Za-z .]*?)\s+(\d{5})(?:-\d{4})?$/);
+            return m ? { city: clean(m[1]), state: clean(m[2]), zip: m[3] } : null;
+          };
+
           let address = { street: "", city: "", state: "", zip: "" };
-          const addrEl = document.querySelector('a[data-type="address"]');
-          if (addrEl) {
-            try {
-              const data = JSON.parse(addrEl.getAttribute("data-value") || "{}");
-              address = {
-                street: data.address || "",
-                city: data.city || "",
-                state: data.state || "",
-                zip: data.zip || ""
-              };
-            } catch {}
+          let partial = null; // city/state/zip from an element that had no street
+          const addrEls = Array.from(document.querySelectorAll('a[data-type="address"], [data-type="address"]'));
+          for (const addrEl of addrEls) {
+            let data = {};
+            try { data = JSON.parse(addrEl.getAttribute("data-value") || "{}"); } catch {}
+            const text = addrEl.innerText || addrEl.textContent || "";
+            const lines = text.split(/\n+/).map(clean).filter(Boolean);
+            const csz = parseCsz(text);
+            const found = {
+              street: clean(data.address || data.street || data.address1 || data.address_1 || data.line1 || ""),
+              city: clean(data.city || "") || (csz ? csz.city : ""),
+              state: clean(data.state || "") || (csz ? csz.state : ""),
+              zip: clean(data.zip || data.postal_code || data.zipcode || "") || (csz ? csz.zip : "")
+            };
+            // Two-line display: the street is the first line
+            if (!found.street && lines.length > 1) found.street = lines[0];
+            // One-line display: "123 Main St, Miami, FL 33101"
+            if (!found.street && lines.length === 1) {
+              const one = lines[0].match(/^(.+?),\s*[^,]+,\s*[A-Za-z .]+\s+\d{5}(?:-\d{4})?$/);
+              if (one) found.street = one[1];
+            }
+            if (found.street) { address = found; break; }
+            if (!partial && (found.city || found.state || found.zip)) partial = found;
           }
+          if (!address.street) {
+            // New contact page: plain text in <span class="tw:whitespace-pre-line">street\nCity, State  ZIP</span>,
+            // in the row labelled "Address". "Owner Mailing Address" is a different thing and is skipped.
+            const readSpan = (el) => {
+              const raw = el.textContent || "";
+              const ls = raw.split(/\n+/).map(clean).filter(Boolean);
+              const csz = parseCsz(raw);
+              return csz && ls.length > 1 ? { street: ls.slice(0, -1).join(", "), city: csz.city, state: csz.state, zip: csz.zip } : null;
+            };
+            let hit = null;
+            for (const th of Array.from(document.querySelectorAll("th")).filter((t) => /^address$/i.test(clean(t.textContent)))) {
+              const box = th.closest("tbody") || th.closest("table");
+              for (const sp of box ? Array.from(box.querySelectorAll('[class~="tw:whitespace-pre-line"]')) : []) {
+                hit = readSpan(sp);
+                if (hit) break;
+              }
+              if (hit) break;
+            }
+            if (!hit) {
+              for (const sp of Array.from(document.querySelectorAll('[class~="tw:whitespace-pre-line"]'))) {
+                const label = clean(sp.closest("tr")?.querySelector("th")?.textContent || "");
+                if (/mailing/i.test(label)) continue;
+                hit = readSpan(sp);
+                if (hit) break;
+              }
+            }
+            if (hit) address = hit;
+          }
+          if (!address.street && partial) address = partial;
+          address.state = stateAbbr(address.state);
 
           // Link grabber
           const links = Array.from(document.querySelectorAll("a[href]")).map((a) => a.getAttribute("href"));
@@ -681,11 +832,26 @@ const selectFolderInPage = (targetFolderName) => {
           const zillowRelative = links.find((h) => h.includes("/zillow/go_to_site")) || "";
           const zillowLink = zillowRelative ? `https://www.vulcan7dialer.com${zillowRelative}` : "";
 
+          const detailEmail = (() => {
+            const re = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+            for (const th of Array.from(document.querySelectorAll("th"))) {
+              if (!/^e-?mail$/i.test(clean(th.textContent))) continue;
+              const box = th.closest("tbody") || th.closest("table");
+              if (!box) continue;
+              const c = box.cloneNode(true);
+              c.querySelectorAll('th, [data-test="row-controls"]').forEach((e) => e.remove());
+              const m = clean(c.textContent).match(re);
+              if (m) return m[0];
+            }
+            return "";
+          })();
+
           const { beds, baths } = getBedsAndBaths();
           const { phones, dnc } = getPhones();
           const owner2 = getOwner2();
 
           return {
+            detail_email: detailEmail,
             street: address.street,
             city: address.city,
             state: address.state,
@@ -730,6 +896,40 @@ const selectFolderInPage = (targetFolderName) => {
 
         // Make "phone" match phone_1 from the detail page
         lead.phone = detailData.phone_1 || lead.phone;
+        if (!lead.email && lead.detail_email) lead.email = lead.detail_email;
+
+        // Backup for state and city: the "City, ST" shown on the list row
+        if ((!lead.state || !lead.city) && lead.list_location) {
+          const lm = lead.list_location.match(/^(.+?),\s*([A-Za-z]{2})$/);
+          if (lm) {
+            if (!lead.city) lead.city = lm[1].trim();
+            if (!lead.state) lead.state = lm[2].toUpperCase();
+          }
+        }
+        if (!lead.state) console.warn(`⚠️ No state found for ${lead.full_name} (contact ${lead.contact_id}).`);
+
+        if (!lead.street) {
+          console.warn(`⚠️ No street address read for ${lead.full_name} (contact ${lead.contact_id}).`);
+          if (!addrDumped) {
+            addrDumped = true;
+            const snip = await detailPage.evaluate(() => {
+              const els = Array.from(document.querySelectorAll('[data-type*="address" i], [data-section*="address" i]')).slice(0, 4).map((e) => e.outerHTML);
+              const rows = Array.from(document.querySelectorAll("th")).filter((th) => /address/i.test(th.textContent || "")).slice(0, 3).map((th) => th.parentElement?.outerHTML || "");
+              return els.concat(rows).join("\n").slice(0, 1500) || "(no address element on the page)";
+            }).catch(() => "(could not read the page)");
+            console.log("🐞 Address markup for the first lead with no street:", snip);
+          }
+        }
+        if (!lead.phone_1 && !phoneDumped) {
+          phoneDumped = true;
+          const snip = await detailPage.evaluate(() => {
+            const re = /\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}/;
+            const hit = Array.from(document.querySelectorAll("a, td, span, div")).find((e) => e.children.length === 0 && re.test(e.textContent || ""));
+            const box = hit?.closest("tbody, table, section, div");
+            return (box?.outerHTML || "(no phone-looking text on the detail page)").slice(0, 1500);
+          }).catch(() => "(could not read the page)");
+          console.log(`🐞 No phone read from the detail page for ${lead.full_name}. Phone markup:`, snip);
+        }
       } catch (err) {
         console.error(`⚠️ Detail fetch failed for ${lead.full_name}: ${err.message}`);
         try {
@@ -748,9 +948,23 @@ const selectFolderInPage = (targetFolderName) => {
     // delivered.
     const failedLeads = [];
 
+    // A lead with no phone and no email cannot be created in GHL (it answers 400). A few of
+    // those are skipped with a warning. If half or more are like that, the Vulcan7 layout most
+    // likely changed, so stop before sending anything or moving anything.
+    const noContact = unsentLeads.filter((l) => !toPhone(l.phone) && !String(l.email || "").trim());
+    if (unsentLeads.length >= 3 && noContact.length >= unsentLeads.length / 2) {
+      const rowHtml = await page.evaluate(() => (document.querySelector("tr[data-itemid]")?.outerHTML || "").slice(0, 3000)).catch(() => "");
+      console.log("🐞 First list row markup:", rowHtml);
+      throw new Error(`${noContact.length} of ${unsentLeads.length} leads have no phone and no email, so the scraper is probably not reading Vulcan7 correctly (layout change). Nothing was sent or moved. See the markup lines above.`);
+    }
+    for (const l of noContact) {
+      console.warn(`⚠️ Skipped (no phone and no email found): ${l.full_name} (contact ${l.contact_id})`);
+    }
+    const sendable = unsentLeads.filter((l) => !noContact.includes(l));
+
     let created = 0, updated = 0;
 
-    for (const lead of unsentLeads) {
+    for (const lead of sendable) {
       let ok = false;
 
       for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
